@@ -396,6 +396,8 @@ Secret Key:  egAVd44u33ZEUIDTtksGcHeVeAwywarEdHmf99KM5ajwEsuG3NQFT9coAfiZ6nen4hf
 
 ## ENV 环境变量
 
+完整的上游配置说明（含绑定地址、消息大小限制和中继带宽参数）见 [环境变量参考](docs/environment-variables.md)。
+
 可以使用这些`环境变量`参数來配置 hbbs 和 hbbr。
 您可以像往常一样指定参数，或者使用 .env 文件。
 
