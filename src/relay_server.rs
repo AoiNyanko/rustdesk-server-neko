@@ -17,7 +17,7 @@ use hbb_common::{
         sync::{Mutex, RwLock},
         time::{interval, Duration},
     },
-    ResultType,
+    AddrMangle, ResultType,
 };
 use sodiumoxide::crypto::sign;
 use std::{
@@ -54,6 +54,180 @@ const WS_DEFAULT_MAX_MESSAGE_SIZE: usize = 64 << 20;
 const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
+const UDP_RELAY_CHANNEL_CAP: usize = 4096;
+const UDP_RELAY_TIMEOUT: Duration = Duration::from_secs(30);
+const UDP_RELAY_MAX_DATAGRAM: usize = 64 << 10;
+const UDP_RELAY_MAX_PAIR_ID: usize = 128;
+
+#[derive(Default)]
+struct UdpRelayPair {
+    endpoint_a: Option<SocketAddr>,
+    endpoint_b: Option<SocketAddr>,
+    last_sequence_a: Option<u64>,
+    last_sequence_b: Option<u64>,
+    attempt: u32,
+    last_seen: Option<std::time::Instant>,
+}
+
+impl UdpRelayPair {
+    fn accepts_sequence(&mut self, addr: SocketAddr, sequence: u64) -> bool {
+        let last = if self.endpoint_a == Some(addr) {
+            &mut self.last_sequence_a
+        } else if self.endpoint_b == Some(addr) {
+            &mut self.last_sequence_b
+        } else {
+            return false;
+        };
+        if last.is_some_and(|last| sequence <= last) {
+            return false;
+        }
+        *last = Some(sequence);
+        true
+    }
+}
+
+fn check_udp_relay_key(key: &str, rf: &RequestRelay, addr: SocketAddr) -> ResultType<()> {
+    if !rf.udp {
+        bail!("UDP relay offer did not request UDP from {addr}");
+    }
+    if !key.is_empty() && rf.licence_key != key {
+        bail!("UDP relay authentication failed from {addr}");
+    }
+    if rf.uuid.is_empty() || rf.uuid.len() > UDP_RELAY_MAX_PAIR_ID {
+        bail!("invalid UDP relay pair id");
+    }
+    Ok(())
+}
+
+async fn udp_relay_io(
+    socket: hbb_common::tokio::net::UdpSocket,
+    key: String,
+    total_limiter: Arc<Limiter>,
+) {
+    use hbb_common::udp_relay::{self, UdpRelayFrameKind};
+    use hbb_common::tokio::sync::Mutex as TokioMutex;
+
+    let socket = Arc::new(socket);
+    let pairs: Arc<TokioMutex<HashMap<[u8; udp_relay::UDP_RELAY_CHANNEL_LEN], UdpRelayPair>>> =
+        Default::default();
+    let mut cleanup = interval(Duration::from_secs(10));
+    let mut buf = vec![0u8; UDP_RELAY_MAX_DATAGRAM];
+    loop {
+        tokio::select! {
+            result = socket.recv_from(&mut buf[..]) => {
+                let (size, addr) = match result {
+                    Ok(v) => v,
+                    Err(err) => {
+                        log::warn!("UDP relay receive error: {err}");
+                        continue;
+                    }
+                };
+                let frame = match udp_relay::parse(&buf[..size]) {
+                    Ok(frame) => frame,
+                    Err(_) => continue,
+                };
+                let body = &buf[frame.body_offset..size];
+                if frame.kind == UdpRelayFrameKind::Offer {
+                    let Some(rf) = RendezvousMessage::parse_from_bytes(body).ok().and_then(|m| match m.union {
+                        Some(rendezvous_message::Union::RequestRelay(rf)) => Some(rf),
+                        _ => None,
+                    }) else { continue };
+                    if rf.udp_attempt != frame.attempt || check_udp_relay_key(&key, &rf, addr).is_err() {
+                        continue;
+                    }
+                    let channel = udp_relay::channel_id(&rf.uuid, frame.attempt, &key);
+                    if channel == [0; udp_relay::UDP_RELAY_CHANNEL_LEN] || channel != frame.channel {
+                        continue;
+                    }
+                    let mut pairs = pairs.lock().await;
+                    if !pairs.contains_key(&channel) && pairs.len() >= UDP_RELAY_CHANNEL_CAP {
+                        continue;
+                    }
+                    let pair = pairs.entry(channel).or_insert_with(|| UdpRelayPair {
+                        attempt: frame.attempt,
+                        ..Default::default()
+                    });
+                    if pair.attempt != frame.attempt {
+                        continue;
+                    }
+                    if pair.endpoint_a.is_none() {
+                        pair.endpoint_a = Some(addr);
+                    } else if pair.endpoint_a == Some(addr) {
+                        // Duplicate offer from the waiting side.
+                    } else if pair.endpoint_b.is_none() || pair.endpoint_b == Some(addr) {
+                        pair.endpoint_b = Some(addr);
+                    } else {
+                        continue;
+                    }
+                    pair.last_seen = Some(std::time::Instant::now());
+                    if let (Some(endpoint_a), Some(endpoint_b)) = (pair.endpoint_a, pair.endpoint_b) {
+                        for (recipient, peer_addr) in [(endpoint_a, endpoint_b), (endpoint_b, endpoint_a)] {
+                            let accept = udp_relay::encode(
+                                UdpRelayFrameKind::Accept,
+                                channel,
+                                frame.attempt,
+                                0,
+                                &AddrMangle::encode(peer_addr),
+                            );
+                            if let Ok(accept) = accept {
+                                allow_err!(socket.send_to(&accept, recipient).await);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mut pairs = pairs.lock().await;
+                let Some(pair) = pairs.get_mut(&frame.channel) else { continue };
+                if pair.attempt != frame.attempt || !pair.accepts_sequence(addr, frame.sequence) {
+                    continue;
+                }
+                pair.last_seen = Some(std::time::Instant::now());
+                let peer = if pair.endpoint_a == Some(addr) {
+                    pair.endpoint_b
+                } else {
+                    pair.endpoint_a
+                };
+                let Some(peer) = peer else { continue };
+                if !body.is_empty() {
+                    total_limiter.consume(body.len() * 8).await;
+                }
+                if let Ok(forwarded) = udp_relay::encode(
+                    frame.kind,
+                    frame.channel,
+                    frame.attempt,
+                    frame.sequence,
+                    body,
+                ) {
+                    allow_err!(socket.send_to(&forwarded, peer).await);
+                }
+                if frame.kind == UdpRelayFrameKind::Close {
+                    pairs.remove(&frame.channel);
+                }
+            }
+            _ = cleanup.tick() => {
+                let now = std::time::Instant::now();
+                pairs.lock().await.retain(|_, pair| {
+                    pair.last_seen
+                        .map(|tm| now.duration_since(tm) < UDP_RELAY_TIMEOUT)
+                        .unwrap_or(false)
+                });
+            }
+        }
+    }
+}
+
+fn parse_udp_relay_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "y" | "yes" | "on"
+    )
+}
+
+// The UDP relay listener stays off unless the operator opts in, so an existing hbbr
+// deployment keeps exactly the TCP/WebSocket surface it had before the upgrade.
+fn udp_relay_enabled() -> bool {
+    parse_udp_relay_flag(&crate::common::get_arg("UDP_RELAY"))
+}
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start_with_bind(
@@ -94,7 +268,30 @@ pub async fn start_with_bind(
     );
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
-    let port2 = port + 2;
+    if udp_relay_enabled() {
+        let udp_port = match port.checked_add(1) {
+            Some(udp_port) => udp_port,
+            None => bail!("UDP relay port overflows the TCP relay port {port}"),
+        };
+        log::info!("Listening on udp relay :{}", udp_port);
+        let udp_relay_sockets = crate::common::listen_udp_relays(bind_addr, udp_port).await?;
+        let udp_relay_limiter =
+            Arc::new(<Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _));
+        let udp_relay_key = key.clone();
+        for socket in udp_relay_sockets {
+            tokio::spawn(udp_relay_io(
+                socket,
+                udp_relay_key.clone(),
+                udp_relay_limiter.clone(),
+            ));
+        }
+    } else {
+        log::info!("UDP relay disabled, set UDP_RELAY=1 to listen on tcp port + 1");
+    }
+    let port2 = match port.checked_add(2) {
+        Some(port2) => port2,
+        None => bail!("WebSocket relay port overflows the TCP relay port {port}"),
+    };
     log::info!("Listening on websocket :{}", port2);
     let main_task = async move {
         loop {
@@ -644,6 +841,174 @@ async fn relay(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod udp_relay_tests {
+    use super::*;
+    use hbb_common::udp_relay::{self, UdpRelayFrameKind};
+
+    const UUID: &str = "udp-relay-loopback-test";
+    const ATTEMPT: u32 = 7;
+
+    fn offer(key: &str, attempt: u32, udp: bool) -> (Bytes, [u8; 16]) {
+        let mut request = RendezvousMessage::new();
+        request.set_request_relay(RequestRelay {
+            uuid: UUID.to_owned(),
+            licence_key: key.to_owned(),
+            udp,
+            udp_attempt: attempt,
+            ..Default::default()
+        });
+        let channel = udp_relay::channel_id(UUID, attempt, key);
+        (
+            udp_relay::encode(
+                UdpRelayFrameKind::Offer,
+                channel,
+                attempt,
+                0,
+                &request.write_to_bytes().expect("serialize relay request"),
+            )
+            .expect("encode offer"),
+            channel,
+        )
+    }
+
+    #[tokio::test]
+    async fn udp_relay_pairs_forwards_and_rejects_replay() {
+        let relay = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let relay_addr = relay.local_addr().expect("relay address");
+        let peer_a = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer a");
+        let peer_b = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer b");
+        let peer_a_addr = peer_a.local_addr().expect("peer a address");
+        let peer_b_addr = peer_b.local_addr().expect("peer b address");
+        let limiter = Arc::new(<Limiter>::new((1024 * 1024) as f64));
+        let task = tokio::spawn(udp_relay_io(relay, String::new(), limiter));
+
+        let (offer, channel) = offer("", ATTEMPT, true);
+        peer_a.send_to(&offer, relay_addr).await.expect("peer a offer");
+        peer_b.send_to(&offer, relay_addr).await.expect("peer b offer");
+
+        let mut buf = [0u8; 2048];
+        for (peer, expected) in [(&peer_a, peer_b_addr), (&peer_b, peer_a_addr)] {
+            let (size, _) = timeout(2000, peer.recv_from(&mut buf))
+                .await
+                .expect("accept timeout")
+                .expect("accept datagram");
+            let frame = udp_relay::parse(&buf[..size]).expect("accept frame");
+            assert_eq!(frame.kind, UdpRelayFrameKind::Accept);
+            assert_eq!(frame.channel, channel);
+            assert_eq!(AddrMangle::decode(&buf[frame.body_offset..size]), expected);
+        }
+
+        let data_a = udp_relay::encode(UdpRelayFrameKind::Data, channel, ATTEMPT, 1, b"from-a")
+            .expect("data frame");
+        peer_a.send_to(&data_a, relay_addr).await.expect("send data a");
+        let (size, _) = timeout(2000, peer_b.recv_from(&mut buf))
+            .await
+            .expect("data timeout")
+            .expect("data datagram");
+        let frame = udp_relay::parse(&buf[..size]).expect("data frame");
+        assert_eq!(frame.kind, UdpRelayFrameKind::Data);
+        assert_eq!(&buf[frame.body_offset..size], b"from-a");
+
+        peer_a.send_to(&data_a, relay_addr).await.expect("replay data a");
+        assert!(timeout(200, peer_b.recv_from(&mut buf))
+            .await
+            .is_err());
+
+        let close = udp_relay::encode(UdpRelayFrameKind::Close, channel, ATTEMPT, 1, &[])
+            .expect("close frame");
+        peer_b.send_to(&close, relay_addr).await.expect("send close");
+        let (size, _) = timeout(2000, peer_a.recv_from(&mut buf))
+            .await
+            .expect("close timeout")
+            .expect("close datagram");
+        assert_eq!(
+            udp_relay::parse(&buf[..size]).expect("close frame").kind,
+            UdpRelayFrameKind::Close
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_relay_rejects_wrong_key_attempt_and_non_udp_offer() {
+        let relay = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let relay_addr = relay.local_addr().expect("relay address");
+        let peer = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let limiter = Arc::new(<Limiter>::new((1024 * 1024) as f64));
+        let task = tokio::spawn(udp_relay_io(relay, "server-key".to_owned(), limiter));
+        let mut buf = [0u8; 2048];
+
+        let (bad_key, _) = offer("wrong-key", ATTEMPT, true);
+        peer.send_to(&bad_key, relay_addr).await.expect("bad key offer");
+        let (not_udp, _) = offer("server-key", ATTEMPT, false);
+        peer.send_to(&not_udp, relay_addr).await.expect("non-udp offer");
+
+        let mut request = RendezvousMessage::new();
+        request.set_request_relay(RequestRelay {
+            uuid: UUID.to_owned(),
+            licence_key: "server-key".to_owned(),
+            udp: true,
+            udp_attempt: ATTEMPT + 1,
+            ..Default::default()
+        });
+        let channel = udp_relay::channel_id(UUID, ATTEMPT + 1, "server-key");
+        let wrong_attempt = udp_relay::encode(
+            UdpRelayFrameKind::Offer,
+            channel,
+            ATTEMPT,
+            0,
+            &request.write_to_bytes().expect("serialize relay request"),
+        )
+        .expect("wrong attempt offer");
+        peer.send_to(&wrong_attempt, relay_addr)
+            .await
+            .expect("wrong attempt offer send");
+
+        assert!(timeout(250, peer.recv_from(&mut buf))
+            .await
+            .is_err());
+        task.abort();
+    }
+}
+
+#[cfg(test)]
+mod udp_relay_flag_tests {
+    use super::{parse_udp_relay_flag, udp_relay_enabled};
+
+    #[test]
+    fn udp_relay_flag_is_opt_in() {
+        for disabled in ["", "0", "false", "no", "off", "auto"] {
+            assert!(!parse_udp_relay_flag(disabled), "{disabled} must not enable UDP relay");
+        }
+        for enabled in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_udp_relay_flag(enabled), "{enabled} must enable UDP relay");
+        }
+    }
+
+    #[test]
+    fn udp_relay_is_disabled_without_an_explicit_flag() {
+        let previous = std::env::var_os("UDP_RELAY");
+        std::env::remove_var("UDP_RELAY");
+        assert!(!udp_relay_enabled());
+        std::env::set_var("UDP_RELAY", "1");
+        assert!(udp_relay_enabled());
+        match previous {
+            Some(value) => std::env::set_var("UDP_RELAY", value),
+            None => std::env::remove_var("UDP_RELAY"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -109,6 +109,16 @@ fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
 }
 
 // A peer acknowledging a RequestRelay leaves both fields empty.
+fn validate_quic_fingerprint(value: &str, quic: bool) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return if quic { Err("Missing QUIC certificate fingerprint") } else { Ok(()) };
+    }
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid QUIC certificate fingerprint");
+    }
+    Ok(())
+}
+
 fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'static str> {
     if uuid.is_empty() && relay_server.is_empty() {
         return Ok(());
@@ -659,8 +669,27 @@ impl RendezvousServer {
                     }
                     return true;
                 }
+                Some(rendezvous_message::Union::IceCandidate(mut ice)) => {
+                    if ice.id.is_empty()
+                        || ice.id.len() > MAX_PEER_ID_LEN
+                        || ice.session_key.is_empty()
+                        || ice.session_key.len() > 1024
+                        || ice.candidate.len() > 16 << 10
+                    {
+                        return false;
+                    }
+                    if let Some(peer) = self.pm.get_in_memory(&ice.id).await {
+                        let peer_addr = peer.read().await.socket_addr;
+                        ice.socket_addr = AddrMangle::encode(addr).into();
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_ice_candidate(ice);
+                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                    }
+                }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
-                    if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server) {
+                    if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server)
+                        .and_then(|_| validate_quic_fingerprint(&rr.quic_fingerprint, rr.quic))
+                    {
                         log::warn!(
                             "Drop RelayResponse from {addr}: {err} (length {})",
                             rr.uuid.len()
@@ -944,6 +973,8 @@ impl RendezvousServer {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
             relay_server: phs.relay_server.clone(),
+            socket_addr_v6: phs.socket_addr_v6.clone(),
+            webrtc_sdp_answer: phs.webrtc_sdp_answer.clone(),
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -1098,10 +1129,20 @@ impl RendezvousServer {
                     peer_addr,
                     addr
                 );
+                let socket_addr_v6 = ph.socket_addr_v6.clone();
+                let webrtc_sdp_offer = ph.webrtc_sdp_offer.clone();
+                let udp_port = ph.udp_port;
+                let force_relay = ph.force_relay;
+                let upnp_port = ph.upnp_port;
                 msg_out.set_punch_hole(PunchHole {
                     socket_addr,
                     nat_type: ph.nat_type,
                     relay_server,
+                    udp_port,
+                    force_relay,
+                    upnp_port,
+                    socket_addr_v6,
+                    webrtc_sdp_offer,
                     ..Default::default()
                 });
             }
@@ -1889,6 +1930,17 @@ mod tests {
         ] {
             assert!(validate_relay_uuid(value).is_err(), "accepted {value:?}");
             assert!(validate_relay_response(value, "relay.example").is_err());
+        }
+    }
+
+    #[test]
+    fn quic_relay_fingerprint_validation() {
+        let fingerprint = "ab".repeat(32);
+        assert_eq!(validate_quic_fingerprint("", false), Ok(()));
+        assert!(validate_quic_fingerprint("", true).is_err());
+        assert_eq!(validate_quic_fingerprint(&fingerprint, true), Ok(()));
+        for invalid in ["xyz", &"ab".repeat(31), &"zz".repeat(32)] {
+            assert!(validate_quic_fingerprint(invalid, true).is_err());
         }
     }
 

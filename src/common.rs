@@ -8,7 +8,7 @@ use std::{
     fs,
     io::prelude::*,
     io::Read,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
@@ -729,4 +729,36 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), contents);
         std::env::set_current_dir(directory.path().parent().unwrap()).unwrap();
     }
+}
+
+pub async fn listen_udp_relays(
+    bind_addr: Option<IpAddr>,
+    port: u16,
+) -> ResultType<Vec<hbb_common::tokio::net::UdpSocket>> {
+    if let Some(ip) = bind_addr {
+        return Ok(vec![
+            hbb_common::tokio::net::UdpSocket::bind(SocketAddr::new(ip, port)).await?,
+        ]);
+    }
+    let mut sockets = Vec::with_capacity(2);
+    let mut errors = Vec::with_capacity(2);
+    for ip in [
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    ] {
+        match hbb_common::tokio::net::UdpSocket::bind(SocketAddr::new(ip, port)).await {
+            Ok(socket) => {
+                log::info!("UDP relay listening on {}", socket.local_addr()?);
+                sockets.push(socket);
+            }
+            Err(err) => errors.push(format!("{}: {}", ip, err)),
+        }
+    }
+    if sockets.is_empty() {
+        return Err(hbb_common::anyhow::anyhow!(
+            "failed to bind UDP relay: {}",
+            errors.join("; ")
+        ));
+    }
+    Ok(sockets)
 }
