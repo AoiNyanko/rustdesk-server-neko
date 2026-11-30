@@ -563,11 +563,17 @@ impl RendezvousServer {
                     // UDP PunchHoleRequest is intentionally unsupported.
                     // The supported client path sends PunchHoleRequest over TCP/WS.
                 }
-                Some(rendezvous_message::Union::PunchHoleSent(_)) => {
-                    // UDP PunchHoleSent is intentionally unsupported to avoid UDP reflection/amplification
+                Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
+                    // The controlled side answers a UDP punch by sending PunchHoleSent back on the
+                    // UDP socket, and hbbs observes that source address to pair the two. Dropping
+                    // it here breaks the entire UDP punch: the controller waits out its retries
+                    // and the native KCP/QUIC transports never establish. Only a registered peer
+                    // can reach this, and the reply goes to the controller that requested the
+                    // punch, so this is not a reflection/amplification vector.
+                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
                 }
-                Some(rendezvous_message::Union::LocalAddr(_)) => {
-                    // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
+                Some(rendezvous_message::Union::LocalAddr(la)) => {
+                    allow_err!(self.handle_local_addr(la, addr, None).await);
                 }
                 Some(rendezvous_message::Union::ConfigureUpdate(mut cu)) => {
                     if try_into_v4(addr).ip().is_loopback() && cu.serial > self.inner.serial {
