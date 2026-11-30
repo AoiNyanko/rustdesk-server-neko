@@ -600,6 +600,19 @@ impl RendezvousServer {
                         socket.send(&msg_out, addr).await?;
                     }
                 }
+                Some(rendezvous_message::Union::TestNatRequest(_)) => {
+                    // The controller's UDP punch measures its public mapping by sending this over
+                    // the very socket it will punch with, so it must be answered here (the TCP
+                    // handler cannot observe the UDP source port). Reply with the port only and
+                    // never the ConfigUpdate: the response then cannot exceed the request by a
+                    // useful factor, so this stays unusable for UDP reflection/amplification.
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_test_nat_response(TestNatResponse {
+                        port: addr.port() as _,
+                        ..Default::default()
+                    });
+                    socket.send(&msg_out, addr).await?;
+                }
                 _ => {}
             }
         }
