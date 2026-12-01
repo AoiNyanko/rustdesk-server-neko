@@ -570,7 +570,7 @@ impl RendezvousServer {
                     // and the native KCP/QUIC transports never establish. Only a registered peer
                     // can reach this, and the reply goes to the controller that requested the
                     // punch, so this is not a reflection/amplification vector.
-                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    allow_err!(self.handle_hole_sent(phs, addr, None, true).await);
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
@@ -689,20 +689,29 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::IceCandidate(mut ice)) => {
-                    if ice.id.is_empty()
-                        || ice.id.len() > MAX_PEER_ID_LEN
+                    if ice.id.len() > MAX_PEER_ID_LEN
                         || ice.session_key.is_empty()
                         || ice.session_key.len() > 1024
                         || ice.candidate.len() > 16 << 10
                     {
                         return false;
                     }
-                    if let Some(peer) = self.pm.get_in_memory(&ice.id).await {
-                        let peer_addr = peer.read().await.socket_addr;
-                        ice.socket_addr = AddrMangle::encode(addr).into();
+                    if !ice.id.is_empty() {
+                        if let Some(peer) = self.pm.get_in_memory(&ice.id).await {
+                            let peer_addr = peer.read().await.socket_addr;
+                            ice.socket_addr = AddrMangle::encode(addr).into();
+                            let mut msg_out = RendezvousMessage::new();
+                            msg_out.set_ice_candidate(ice);
+                            self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        }
+                    } else if !ice.socket_addr.is_empty() {
+                        let addr_a = AddrMangle::decode(&ice.socket_addr);
+                        ice.socket_addr = Default::default();
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_ice_candidate(ice);
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        self.send_to_tcp_keep(msg_out, addr_a).await;
+                    } else {
+                        return false;
                     }
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
@@ -717,6 +726,7 @@ impl RendezvousServer {
                     }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     rr.socket_addr = Default::default();
+                    let keep_for_ice = !rr.webrtc_sdp_answer.is_empty();
                     let id = rr.id();
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
@@ -732,10 +742,14 @@ impl RendezvousServer {
                         }
                     }
                     msg_out.set_relay_response(rr);
-                    allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    if keep_for_ice {
+                        self.send_to_tcp_keep(msg_out, addr_b).await;
+                    } else {
+                        allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    }
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
-                    allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    allow_err!(self.handle_hole_sent(phs, addr, None, false).await);
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
@@ -978,20 +992,23 @@ impl RendezvousServer {
         phs: PunchHoleSent,
         addr: SocketAddr,
         socket: Option<&'a mut FramedSocket>,
+        is_udp: bool,
     ) -> ResultType<()> {
         // punch hole sent from B, tell A that B is ready to be connected
         let addr_a = AddrMangle::decode(&phs.socket_addr);
         log::debug!(
             "{} punch hole response to {:?} from {:?}",
-            if socket.is_none() { "TCP" } else { "UDP" },
+            if is_udp { "UDP" } else { "TCP" },
             &addr_a,
             &addr
         );
+        let keep_for_ice = !phs.webrtc_sdp_answer.is_empty();
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
             pk: self.get_pk(&phs.version, phs.id).await,
             relay_server: phs.relay_server.clone(),
+            is_udp,
             socket_addr_v6: phs.socket_addr_v6.clone(),
             webrtc_sdp_answer: phs.webrtc_sdp_answer.clone(),
             ..Default::default()
@@ -1002,6 +1019,8 @@ impl RendezvousServer {
         msg_out.set_punch_hole_response(p);
         if let Some(socket) = socket {
             socket.send(&msg_out, addr_a).await?;
+        } else if keep_for_ice {
+            self.send_to_tcp_keep(msg_out, addr_a).await;
         } else {
             self.send_to_tcp(msg_out, addr_a).await;
         }
@@ -1028,6 +1047,7 @@ impl RendezvousServer {
             socket_addr: la.local_addr.clone(),
             pk: self.get_pk(&la.version, la.id).await,
             relay_server: la.relay_server,
+            socket_addr_v6: la.socket_addr_v6.clone(),
             ..Default::default()
         };
         p.set_is_local(true);
@@ -1139,6 +1159,7 @@ impl RendezvousServer {
                 msg_out.set_fetch_local_addr(FetchLocalAddr {
                     socket_addr,
                     relay_server,
+                    socket_addr_v6: ph.socket_addr_v6.clone(),
                     ..Default::default()
                 });
             } else {
@@ -1219,6 +1240,16 @@ impl RendezvousServer {
         let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         Self::send_to_sink(&mut sink, msg).await;
         Ok(())
+    }
+
+    #[inline]
+    async fn send_to_tcp_keep(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
+        let key = try_into_v4(addr);
+        let mut sink = self.tcp_punch.lock().await.remove(&key);
+        if let Some(mut s) = sink.take() {
+            let _ = timeout(3000, s.send(&msg)).await;
+            self.tcp_punch.lock().await.entry(key).or_insert(s);
+        }
     }
 
     #[inline]

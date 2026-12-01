@@ -60,31 +60,77 @@ const UDP_RELAY_MAX_DATAGRAM: usize = 64 << 10;
 const UDP_RELAY_MAX_PAIR_ID: usize = 128;
 
 #[derive(Default)]
+struct ReplayWindow {
+    initialized: bool,
+    max_seq: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn accept(&mut self, seq: u64) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.max_seq = seq;
+            return true;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= 64 {
+            return false;
+        }
+        let mask = 1u64 << diff;
+        if self.bitmap & mask != 0 {
+            return false;
+        }
+        self.bitmap |= mask;
+        true
+    }
+}
+
+#[derive(Clone)]
+struct UdpRelayEndpoint {
+    addr: SocketAddr,
+    socket: Arc<hbb_common::tokio::net::UdpSocket>,
+}
+
+#[derive(Default)]
 struct UdpRelayPair {
-    endpoint_a: Option<SocketAddr>,
-    endpoint_b: Option<SocketAddr>,
-    last_sequence_a: Option<u64>,
-    last_sequence_b: Option<u64>,
+    endpoint_a: Option<UdpRelayEndpoint>,
+    endpoint_b: Option<UdpRelayEndpoint>,
+    replay_a: ReplayWindow,
+    replay_b: ReplayWindow,
     attempt: u32,
     last_seen: Option<std::time::Instant>,
 }
 
 impl UdpRelayPair {
     fn accepts_sequence(&mut self, addr: SocketAddr, sequence: u64) -> bool {
-        let last = if self.endpoint_a == Some(addr) {
-            &mut self.last_sequence_a
-        } else if self.endpoint_b == Some(addr) {
-            &mut self.last_sequence_b
+        let window = if self.endpoint_a.as_ref().is_some_and(|e| e.addr == addr) {
+            &mut self.replay_a
+        } else if self.endpoint_b.as_ref().is_some_and(|e| e.addr == addr) {
+            &mut self.replay_b
         } else {
             return false;
         };
-        if last.is_some_and(|last| sequence <= last) {
-            return false;
-        }
-        *last = Some(sequence);
-        true
+        window.accept(sequence)
     }
 }
+
+type UdpRelayPairs = Arc<
+    hbb_common::tokio::sync::Mutex<
+        HashMap<[u8; hbb_common::udp_relay::UDP_RELAY_CHANNEL_LEN], UdpRelayPair>,
+    >,
+>;
 
 fn check_udp_relay_key(key: &str, rf: &RequestRelay, addr: SocketAddr) -> ResultType<()> {
     if !rf.udp {
@@ -99,17 +145,24 @@ fn check_udp_relay_key(key: &str, rf: &RequestRelay, addr: SocketAddr) -> Result
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn udp_relay_io(
     socket: hbb_common::tokio::net::UdpSocket,
     key: String,
     total_limiter: Arc<Limiter>,
 ) {
-    use hbb_common::udp_relay::{self, UdpRelayFrameKind};
-    use hbb_common::tokio::sync::Mutex as TokioMutex;
+    let pairs: UdpRelayPairs = Default::default();
+    udp_relay_io_shared(Arc::new(socket), pairs, key, total_limiter).await;
+}
 
-    let socket = Arc::new(socket);
-    let pairs: Arc<TokioMutex<HashMap<[u8; udp_relay::UDP_RELAY_CHANNEL_LEN], UdpRelayPair>>> =
-        Default::default();
+async fn udp_relay_io_shared(
+    socket: Arc<hbb_common::tokio::net::UdpSocket>,
+    pairs: UdpRelayPairs,
+    key: String,
+    total_limiter: Arc<Limiter>,
+) {
+    use hbb_common::udp_relay::{self, UdpRelayFrameKind};
+
     let mut cleanup = interval(Duration::from_secs(10));
     let mut buf = vec![0u8; UDP_RELAY_MAX_DATAGRAM];
     loop {
@@ -135,33 +188,48 @@ async fn udp_relay_io(
                     if rf.udp_attempt != frame.attempt || check_udp_relay_key(&key, &rf, addr).is_err() {
                         continue;
                     }
-                    let channel = udp_relay::channel_id(&rf.uuid, frame.attempt, &key);
+                    let channel = udp_relay::channel_id(&rf.uuid, frame.attempt, &rf.licence_key);
                     if channel == [0; udp_relay::UDP_RELAY_CHANNEL_LEN] || channel != frame.channel {
                         continue;
                     }
-                    let mut pairs = pairs.lock().await;
-                    if !pairs.contains_key(&channel) && pairs.len() >= UDP_RELAY_CHANNEL_CAP {
-                        continue;
-                    }
-                    let pair = pairs.entry(channel).or_insert_with(|| UdpRelayPair {
-                        attempt: frame.attempt,
-                        ..Default::default()
-                    });
-                    if pair.attempt != frame.attempt {
-                        continue;
-                    }
-                    if pair.endpoint_a.is_none() {
-                        pair.endpoint_a = Some(addr);
-                    } else if pair.endpoint_a == Some(addr) {
-                        // Duplicate offer from the waiting side.
-                    } else if pair.endpoint_b.is_none() || pair.endpoint_b == Some(addr) {
-                        pair.endpoint_b = Some(addr);
-                    } else {
-                        continue;
-                    }
-                    pair.last_seen = Some(std::time::Instant::now());
-                    if let (Some(endpoint_a), Some(endpoint_b)) = (pair.endpoint_a, pair.endpoint_b) {
-                        for (recipient, peer_addr) in [(endpoint_a, endpoint_b), (endpoint_b, endpoint_a)] {
+                    let paired = {
+                        let mut pairs = pairs.lock().await;
+                        if !pairs.contains_key(&channel) && pairs.len() >= UDP_RELAY_CHANNEL_CAP {
+                            continue;
+                        }
+                        let pair = pairs.entry(channel).or_insert_with(|| UdpRelayPair {
+                            attempt: frame.attempt,
+                            ..Default::default()
+                        });
+                        if pair.attempt != frame.attempt {
+                            continue;
+                        }
+                        let endpoint = UdpRelayEndpoint {
+                            addr,
+                            socket: socket.clone(),
+                        };
+                        if pair.endpoint_a.is_none() {
+                            pair.endpoint_a = Some(endpoint);
+                        } else if pair.endpoint_a.as_ref().is_some_and(|e| e.addr == addr) {
+                            // Duplicate offer from the waiting side.
+                        } else if pair.endpoint_b.is_none()
+                            || pair.endpoint_b.as_ref().is_some_and(|e| e.addr == addr)
+                        {
+                            pair.endpoint_b = Some(endpoint);
+                        } else {
+                            continue;
+                        }
+                        pair.last_seen = Some(std::time::Instant::now());
+                        match (pair.endpoint_a.clone(), pair.endpoint_b.clone()) {
+                            (Some(a), Some(b)) => Some((a, b)),
+                            _ => None,
+                        }
+                    };
+                    if let Some((endpoint_a, endpoint_b)) = paired {
+                        for (recipient, peer_addr) in [
+                            (&endpoint_a, endpoint_b.addr),
+                            (&endpoint_b, endpoint_a.addr),
+                        ] {
                             let accept = udp_relay::encode(
                                 UdpRelayFrameKind::Accept,
                                 channel,
@@ -170,22 +238,28 @@ async fn udp_relay_io(
                                 &AddrMangle::encode(peer_addr),
                             );
                             if let Ok(accept) = accept {
-                                allow_err!(socket.send_to(&accept, recipient).await);
+                                allow_err!(recipient.socket.send_to(&accept, recipient.addr).await);
                             }
                         }
                     }
                     continue;
                 }
-                let mut pairs = pairs.lock().await;
-                let Some(pair) = pairs.get_mut(&frame.channel) else { continue };
-                if pair.attempt != frame.attempt || !pair.accepts_sequence(addr, frame.sequence) {
-                    continue;
-                }
-                pair.last_seen = Some(std::time::Instant::now());
-                let peer = if pair.endpoint_a == Some(addr) {
-                    pair.endpoint_b
-                } else {
-                    pair.endpoint_a
+                let peer = {
+                    let mut pairs = pairs.lock().await;
+                    let Some(pair) = pairs.get_mut(&frame.channel) else { continue };
+                    if pair.attempt != frame.attempt || !pair.accepts_sequence(addr, frame.sequence) {
+                        continue;
+                    }
+                    pair.last_seen = Some(std::time::Instant::now());
+                    let peer = if pair.endpoint_a.as_ref().is_some_and(|e| e.addr == addr) {
+                        pair.endpoint_b.clone()
+                    } else {
+                        pair.endpoint_a.clone()
+                    };
+                    if frame.kind == UdpRelayFrameKind::Close {
+                        pairs.remove(&frame.channel);
+                    }
+                    peer
                 };
                 let Some(peer) = peer else { continue };
                 if !body.is_empty() {
@@ -198,10 +272,7 @@ async fn udp_relay_io(
                     frame.sequence,
                     body,
                 ) {
-                    allow_err!(socket.send_to(&forwarded, peer).await);
-                }
-                if frame.kind == UdpRelayFrameKind::Close {
-                    pairs.remove(&frame.channel);
+                    allow_err!(peer.socket.send_to(&forwarded, peer.addr).await);
                 }
             }
             _ = cleanup.tick() => {
@@ -277,10 +348,12 @@ pub async fn start_with_bind(
         let udp_relay_sockets = crate::common::listen_udp_relays(bind_addr, udp_port).await?;
         let udp_relay_limiter =
             Arc::new(<Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _));
+        let udp_relay_pairs: UdpRelayPairs = Default::default();
         let udp_relay_key = key.clone();
         for socket in udp_relay_sockets {
-            tokio::spawn(udp_relay_io(
-                socket,
+            tokio::spawn(udp_relay_io_shared(
+                Arc::new(socket),
+                udp_relay_pairs.clone(),
                 udp_relay_key.clone(),
                 udp_relay_limiter.clone(),
             ));
@@ -980,6 +1053,82 @@ mod udp_relay_tests {
             .await
             .is_err());
         task.abort();
+    }
+
+    #[test]
+    fn udp_relay_replay_window_allows_reordering_and_blocks_duplicates() {
+        let mut window = super::ReplayWindow::default();
+        assert!(window.accept(5));
+        assert!(window.accept(3));
+        assert!(!window.accept(3));
+        assert!(!window.accept(5));
+        assert!(window.accept(70));
+        assert!(!window.accept(6));
+        assert!(window.accept(7));
+    }
+
+    #[tokio::test]
+    async fn udp_relay_pairs_across_separate_sockets() {
+        let relay_a = Arc::new(
+            hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind relay a"),
+        );
+        let relay_b = Arc::new(
+            hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind relay b"),
+        );
+        let addr_a = relay_a.local_addr().expect("relay a addr");
+        let addr_b = relay_b.local_addr().expect("relay b addr");
+        let peer_a = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer a");
+        let peer_b = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer b");
+        let pairs: super::UdpRelayPairs = Default::default();
+        let limiter = Arc::new(<Limiter>::new((1024 * 1024) as f64));
+        let task_a = tokio::spawn(super::udp_relay_io_shared(
+            relay_a,
+            pairs.clone(),
+            String::new(),
+            limiter.clone(),
+        ));
+        let task_b = tokio::spawn(super::udp_relay_io_shared(
+            relay_b,
+            pairs,
+            String::new(),
+            limiter,
+        ));
+
+        let (pkt, channel) = offer("client-key", ATTEMPT, true);
+        peer_a.send_to(&pkt, addr_a).await.expect("peer a offer");
+        peer_b.send_to(&pkt, addr_b).await.expect("peer b offer");
+
+        let mut buf = [0u8; 2048];
+        for peer in [&peer_a, &peer_b] {
+            let (size, _) = timeout(2000, peer.recv_from(&mut buf))
+                .await
+                .expect("accept timeout")
+                .expect("accept datagram");
+            assert_eq!(
+                udp_relay::parse(&buf[..size]).expect("accept").kind,
+                UdpRelayFrameKind::Accept
+            );
+        }
+
+        let data = udp_relay::encode(UdpRelayFrameKind::Data, channel, ATTEMPT, 1, b"cross")
+            .expect("data frame");
+        peer_a.send_to(&data, addr_a).await.expect("send data");
+        let (size, _) = timeout(2000, peer_b.recv_from(&mut buf))
+            .await
+            .expect("data timeout")
+            .expect("data datagram");
+        let frame = udp_relay::parse(&buf[..size]).expect("data frame");
+        assert_eq!(&buf[frame.body_offset..size], b"cross");
+        task_a.abort();
+        task_b.abort();
     }
 }
 
