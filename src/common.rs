@@ -735,23 +735,38 @@ pub async fn listen_udp_relays(
     bind_addr: Option<IpAddr>,
     port: u16,
 ) -> ResultType<Vec<hbb_common::tokio::net::UdpSocket>> {
+    const RELAY_UDP_BUF_BYTES: usize = 8 * 1024 * 1024;
     if let Some(ip) = bind_addr {
-        return Ok(vec![
-            hbb_common::tokio::net::UdpSocket::bind(SocketAddr::new(ip, port)).await?,
-        ]);
+        let addr = SocketAddr::new(ip, port);
+        let socket = hbb_common::udp::bind_udp_with_buffers(
+            addr,
+            RELAY_UDP_BUF_BYTES,
+            RELAY_UDP_BUF_BYTES,
+            false,
+        )?;
+        log::info!("UDP relay listening on {}", socket.local_addr()?);
+        return Ok(vec![socket]);
     }
     let mut sockets = Vec::with_capacity(2);
     let mut errors = Vec::with_capacity(2);
-    for ip in [
+    for bind_ip in [
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     ] {
-        match hbb_common::tokio::net::UdpSocket::bind(SocketAddr::new(ip, port)).await {
+        // Explicit dual bind: IPv4 wildcard + IPv6-only wildcard so Linux & Windows
+        // can cleanly serve both families on the same port with 8 MiB socket buffers.
+        let addr = SocketAddr::new(bind_ip, port);
+        match hbb_common::udp::bind_udp_with_buffers(
+            addr,
+            RELAY_UDP_BUF_BYTES,
+            RELAY_UDP_BUF_BYTES,
+            bind_ip.is_ipv6(),
+        ) {
             Ok(socket) => {
                 log::info!("UDP relay listening on {}", socket.local_addr()?);
                 sockets.push(socket);
             }
-            Err(err) => errors.push(format!("{}: {}", ip, err)),
+            Err(err) => errors.push(format!("{}: {}", bind_ip, err)),
         }
     }
     if sockets.is_empty() {

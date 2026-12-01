@@ -55,15 +55,21 @@ const WS_DEFAULT_MAX_FRAME_SIZE: usize = 16 << 20;
 const BLACKLIST_FILE: &str = "blacklist.txt";
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 const UDP_RELAY_CHANNEL_CAP: usize = 4096;
-const UDP_RELAY_TIMEOUT: Duration = Duration::from_secs(30);
+const UDP_RELAY_TIMEOUT: Duration = Duration::from_secs(45);
 const UDP_RELAY_MAX_DATAGRAM: usize = 64 << 10;
 const UDP_RELAY_MAX_PAIR_ID: usize = 128;
+
+/// 512-packet sliding anti-replay window (`8 * 64 = 512` sequence numbers).
+/// A 64-packet window falsely dropped valid out-of-order datagrams during
+/// high-bitrate 4K/high-FPS keyframe + RS-FEC bursts.
+const REPLAY_WINDOW_WORDS: usize = 8;
+const REPLAY_WINDOW_BITS: u64 = (REPLAY_WINDOW_WORDS as u64) * 64;
 
 #[derive(Default)]
 struct ReplayWindow {
     initialized: bool,
     max_seq: u64,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
 }
 
 impl ReplayWindow {
@@ -71,28 +77,43 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.bitmap = 1;
+            self.bitmap = [0; REPLAY_WINDOW_WORDS];
+            self.bitmap[0] = 1;
             return true;
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
-            self.bitmap = if shift >= 64 {
-                1
+            if shift >= REPLAY_WINDOW_BITS {
+                self.bitmap = [0; REPLAY_WINDOW_WORDS];
             } else {
-                (self.bitmap << shift) | 1
-            };
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                let mut next = [0u64; REPLAY_WINDOW_WORDS];
+                for i in 0..REPLAY_WINDOW_WORDS {
+                    let dst = i + word_shift;
+                    if dst < REPLAY_WINDOW_WORDS {
+                        next[dst] |= self.bitmap[i] << bit_shift;
+                    }
+                    if bit_shift > 0 && dst + 1 < REPLAY_WINDOW_WORDS {
+                        next[dst + 1] |= self.bitmap[i] >> (64 - bit_shift);
+                    }
+                }
+                self.bitmap = next;
+            }
+            self.bitmap[0] |= 1;
             self.max_seq = seq;
             return true;
         }
         let diff = self.max_seq - seq;
-        if diff >= 64 {
+        if diff >= REPLAY_WINDOW_BITS {
             return false;
         }
-        let mask = 1u64 << diff;
-        if self.bitmap & mask != 0 {
+        let word = (diff / 64) as usize;
+        let mask = 1u64 << (diff % 64);
+        if self.bitmap[word] & mask != 0 {
             return false;
         }
-        self.bitmap |= mask;
+        self.bitmap[word] |= mask;
         true
     }
 }
@@ -127,7 +148,7 @@ impl UdpRelayPair {
 }
 
 type UdpRelayPairs = Arc<
-    hbb_common::tokio::sync::Mutex<
+    std::sync::Mutex<
         HashMap<[u8; hbb_common::udp_relay::UDP_RELAY_CHANNEL_LEN], UdpRelayPair>,
     >,
 >;
@@ -193,7 +214,7 @@ async fn udp_relay_io_shared(
                         continue;
                     }
                     let paired = {
-                        let mut pairs = pairs.lock().await;
+                        let mut pairs = pairs.lock().unwrap();
                         if !pairs.contains_key(&channel) && pairs.len() >= UDP_RELAY_CHANNEL_CAP {
                             continue;
                         }
@@ -245,7 +266,7 @@ async fn udp_relay_io_shared(
                     continue;
                 }
                 let peer = {
-                    let mut pairs = pairs.lock().await;
+                    let mut pairs = pairs.lock().unwrap();
                     let Some(pair) = pairs.get_mut(&frame.channel) else { continue };
                     if pair.attempt != frame.attempt || !pair.accepts_sequence(addr, frame.sequence) {
                         continue;
@@ -265,19 +286,13 @@ async fn udp_relay_io_shared(
                 if !body.is_empty() {
                     total_limiter.consume(body.len() * 8).await;
                 }
-                if let Ok(forwarded) = udp_relay::encode(
-                    frame.kind,
-                    frame.channel,
-                    frame.attempt,
-                    frame.sequence,
-                    body,
-                ) {
-                    allow_err!(peer.socket.send_to(&forwarded, peer.addr).await);
-                }
+                // Zero-copy forward: `&buf[..size]` is already a verified RDU2 frame with
+                // matching header, channel, attempt, sequence, and body length.
+                allow_err!(peer.socket.send_to(&buf[..size], peer.addr).await);
             }
             _ = cleanup.tick() => {
                 let now = std::time::Instant::now();
-                pairs.lock().await.retain(|_, pair| {
+                pairs.lock().unwrap().retain(|_, pair| {
                     pair.last_seen
                         .map(|tm| now.duration_since(tm) < UDP_RELAY_TIMEOUT)
                         .unwrap_or(false)
@@ -337,6 +352,7 @@ pub async fn start_with_bind(
         BLOCKLIST_FILE,
         BLOCKLIST.read().await.len()
     );
+    check_params();
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
     if udp_relay_enabled() {
@@ -619,7 +635,6 @@ async fn io_loop(
     listener_console: Option<TcpListener>,
     key: &str,
 ) {
-    check_params();
     let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
     loop {
         tokio::select! {
@@ -1062,9 +1077,14 @@ mod udp_relay_tests {
         assert!(window.accept(3));
         assert!(!window.accept(3));
         assert!(!window.accept(5));
+        // 512-packet window accepts deep reordering during high-bitrate keyframe bursts.
         assert!(window.accept(70));
+        assert!(window.accept(6));
         assert!(!window.accept(6));
-        assert!(window.accept(7));
+        assert!(window.accept(600));
+        assert!(!window.accept(88)); // 600 - 88 = 512 -> outside window
+        assert!(window.accept(89));  // 600 - 89 = 511 -> inside window
+        assert!(!window.accept(89));
     }
 
     #[tokio::test]
