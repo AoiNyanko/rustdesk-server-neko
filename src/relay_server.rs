@@ -196,6 +196,10 @@ async fn udp_relay_io_shared(
                         continue;
                     }
                 };
+                if let Some(resp) = crate::stun::try_build_binding_response(&buf[..size], addr) {
+                    let _ = socket.send_to(&resp, addr).await;
+                    continue;
+                }
                 let frame = match udp_relay::parse(&buf[..size]) {
                     Ok(frame) => frame,
                     Err(_) => continue,
@@ -1149,6 +1153,40 @@ mod udp_relay_tests {
         assert_eq!(&buf[frame.body_offset..size], b"cross");
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_relay_answers_stun_binding_requests() {
+        let relay = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let relay_addr = relay.local_addr().expect("relay addr");
+        let limiter = Arc::new(Limiter::new(100.0));
+        let task = tokio::spawn(udp_relay_io(relay, String::new(), limiter));
+
+        let peer = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let peer_addr = peer.local_addr().expect("peer addr");
+        let txid = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc];
+        let mut req = Vec::with_capacity(20);
+        req.extend_from_slice(&0x0001u16.to_be_bytes());
+        req.extend_from_slice(&0u16.to_be_bytes());
+        req.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        req.extend_from_slice(&txid);
+
+        peer.send_to(&req, relay_addr).await.expect("send stun");
+        let mut buf = [0u8; 256];
+        let (size, _) = timeout(2000, peer.recv_from(&mut buf))
+            .await
+            .expect("stun timeout")
+            .expect("stun reply");
+        assert_eq!(size, 32);
+        assert_eq!(&buf[0..2], &[0x01, 0x01]);
+        assert_eq!(&buf[8..20], &txid);
+        let mapped_port = u16::from_be_bytes([buf[26], buf[27]]) ^ 0x2112;
+        assert_eq!(mapped_port, peer_addr.port());
+        task.abort();
     }
 }
 

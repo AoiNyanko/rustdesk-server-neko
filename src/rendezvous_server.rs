@@ -511,6 +511,12 @@ impl RendezvousServer {
         socket: &mut FramedSocket,
         key: &str,
     ) -> ResultType<()> {
+        if let Some(resp) = crate::stun::try_build_binding_response(bytes, addr) {
+            if let FramedSocket::Direct(f) = socket {
+                f.send((Bytes::from(resp), addr)).await?;
+            }
+            return Ok(());
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
@@ -702,7 +708,14 @@ impl RendezvousServer {
                             ice.socket_addr = AddrMangle::encode(addr).into();
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_ice_candidate(ice);
-                            self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                            let ws_key = try_into_v4(peer_addr);
+                            let ws_sink = self.ws_map.lock().await.remove(&ws_key);
+                            if let Some(mut s) = ws_sink {
+                                let _ = timeout(3000, s.send(&msg_out)).await;
+                                self.ws_map.lock().await.entry(ws_key).or_insert(s);
+                            } else {
+                                self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                            }
                         }
                     } else if !ice.socket_addr.is_empty() {
                         let addr_a = AddrMangle::decode(&ice.socket_addr);
@@ -713,6 +726,10 @@ impl RendezvousServer {
                     } else {
                         return false;
                     }
+                    // Keep the signaling connection (and `tcp_punch` return route) open so
+                    // subsequent trickled ICE candidates (especially late srflx/relay candidates)
+                    // can flow in both directions.
+                    return true;
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server)
@@ -1264,9 +1281,11 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
-            let mut sink = self.ws_map.lock().await.remove(&try_into_v4(addr));
-            if let Some(s) = sink.as_mut() {
-                s.send(&msg).await;
+            let ws_key = try_into_v4(addr);
+            let sink = self.ws_map.lock().await.remove(&ws_key);
+            if let Some(mut s) = sink {
+                let _ = timeout(3000, s.send(&msg)).await;
+                self.ws_map.lock().await.entry(ws_key).or_insert(s);
             } else {
                 self.tx.send(Data::Msg(msg.into(), addr))?;
             }
@@ -2023,5 +2042,50 @@ mod tests {
             assert_eq!(lock.front().unwrap().to_id, format!("peer{}", max % 31));
             assert_eq!(lock.back().unwrap().to_id, format!("peer{}", (max * 2 - 1) % 31));
         }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn handle_tcp_keeps_connection_alive_for_ice_candidate() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (pk_b, sk_b) = box_::gen_keypair();
+        let mut rs = RendezvousServer {
+            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            pm: PeerMap::new().await.unwrap(),
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk: None,
+                secure_tcp_pk_b: pk_b,
+                secure_tcp_sk_b: sk_b,
+            }),
+            ws_map: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let mut msg = RendezvousMessage::new();
+        msg.set_ice_candidate(IceCandidate {
+            id: "123456789".to_owned(),
+            session_key: "sha-256 AA:BB".to_owned(),
+            candidate: r#"{"candidate":"candidate:1 1 udp 1 203.0.113.5 40000 typ srflx"}"#
+                .to_owned(),
+            ..Default::default()
+        });
+        let bytes = msg.write_to_bytes().unwrap();
+        let mut sink = None;
+        let keep = rs
+            .handle_tcp(
+                &bytes,
+                &mut sink,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45000),
+                "",
+                false,
+            )
+            .await;
+        assert!(keep, "IceCandidate must return true to keep trickle TCP alive");
     }
 }
