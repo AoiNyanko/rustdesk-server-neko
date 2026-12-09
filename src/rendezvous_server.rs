@@ -871,8 +871,33 @@ impl RendezvousServer {
         addr: SocketAddr,
         ws: bool,
     ) -> Result<register_pk_response::Result, register_pk_response::Result> {
-        if rk.uuid.is_empty() || rk.pk.is_empty() {
+        if rk.uuid.is_empty() {
             return Err(INVALID_ID_FORMAT);
+        }
+        // Stock clients send RegisterPk with old_id + empty pk to request an ID rename.
+        if rk.pk.is_empty() {
+            if rk.old_id.is_empty() {
+                return Err(INVALID_ID_FORMAT);
+            }
+            let allow_change_id = !matches!(
+                std::env::var("ALLOW_CHANGE_ID")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "off" | "no"
+            );
+            if !allow_change_id {
+                return Err(INVALID_ID_FORMAT);
+            }
+            if !hbb_common::is_valid_custom_id(&rk.id) || rk.id.len() > MAX_PEER_ID_LEN {
+                return Err(INVALID_ID_FORMAT);
+            }
+            let ip = addr.ip().to_string();
+            if !self.check_ip_blocker(&ip, &rk.id).await {
+                return Err(TOO_FREQUENT);
+            }
+            return self.pm.change_id(&rk.old_id, &rk.id, &rk.uuid).await;
         }
         let id = rk.id;
         let ip = addr.ip().to_string();

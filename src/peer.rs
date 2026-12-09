@@ -180,4 +180,106 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    pub(crate) async fn change_id(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        uuid: &[u8],
+    ) -> Result<register_pk_response::Result, register_pk_response::Result> {
+        let Some(old_peer) = self.get(old_id).await else {
+            return Err(register_pk_response::Result::UUID_MISMATCH);
+        };
+        let (guid, pk, info_str) = {
+            let r = old_peer.read().await;
+            if r.uuid.as_ref() != uuid || r.uuid.is_empty() {
+                return Err(register_pk_response::Result::UUID_MISMATCH);
+            }
+            (
+                r.guid.clone(),
+                r.pk.clone(),
+                serde_json::to_string(&r.info).unwrap_or_default(),
+            )
+        };
+        if old_id == new_id {
+            return Ok(register_pk_response::Result::OK);
+        }
+        if let Some(existing) = self.get(new_id).await {
+            if !existing.read().await.uuid.is_empty() {
+                return Err(register_pk_response::Result::ID_EXISTS);
+            }
+        }
+        if !guid.is_empty() {
+            if let Err(err) = self.db.update_pk(&guid, new_id, &pk, &info_str).await {
+                log::error!("db.update_pk (change_id {} -> {}) failed: {}", old_id, new_id, err);
+                return Err(register_pk_response::Result::SERVER_ERROR);
+            }
+        }
+        let mut map = self.map.write().await;
+        if let Some(existing) = map.get(new_id) {
+            if !existing.read().await.uuid.is_empty() {
+                return Err(register_pk_response::Result::ID_EXISTS);
+            }
+        }
+        map.remove(old_id);
+        map.insert(new_id.to_owned(), old_peer);
+        log::info!("change_id {} -> {} ok", old_id, new_id);
+        Ok(register_pk_response::Result::OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hbb_common::tokio;
+
+    #[tokio::test]
+    async fn change_id_migrates_peer_and_enforces_uuid_and_uniqueness() {
+        let pm = PeerMap {
+            map: Default::default(),
+            db: database::Database::new("sqlite::memory:").await.unwrap(),
+        };
+        let peer_a = pm.get_or("old_peer_1").await;
+        let mut pm_mut = pm.clone();
+        let res = pm_mut
+            .update_pk(
+                "old_peer_1".to_owned(),
+                peer_a,
+                "127.0.0.1:12345".parse().unwrap(),
+                Bytes::from_static(b"uuid-aaa"),
+                Bytes::from_static(b"pk-aaa"),
+                "127.0.0.1".to_owned(),
+            )
+            .await;
+        assert_eq!(res, register_pk_response::Result::OK);
+
+        let peer_b = pm.get_or("taken_id_2").await;
+        pm_mut
+            .update_pk(
+                "taken_id_2".to_owned(),
+                peer_b,
+                "127.0.0.1:12346".parse().unwrap(),
+                Bytes::from_static(b"uuid-bbb"),
+                Bytes::from_static(b"pk-bbb"),
+                "127.0.0.1".to_owned(),
+            )
+            .await;
+
+        assert_eq!(
+            pm.change_id("old_peer_1", "new_peer_1", b"wrong-uuid").await,
+            Err(register_pk_response::Result::UUID_MISMATCH)
+        );
+        assert_eq!(
+            pm.change_id("old_peer_1", "taken_id_2", b"uuid-aaa").await,
+            Err(register_pk_response::Result::ID_EXISTS)
+        );
+        assert_eq!(
+            pm.change_id("old_peer_1", "new_peer_1", b"uuid-aaa").await,
+            Ok(register_pk_response::Result::OK)
+        );
+        assert!(pm.get("old_peer_1").await.is_none());
+        let migrated = pm.get("new_peer_1").await.expect("migrated peer");
+        assert_eq!(migrated.read().await.uuid.as_ref(), b"uuid-aaa");
+        assert_eq!(migrated.read().await.pk.as_ref(), b"pk-aaa");
+    }
 }
