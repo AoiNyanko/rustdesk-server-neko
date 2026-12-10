@@ -50,6 +50,8 @@ enum Data {
 }
 
 const REG_TIMEOUT: i64 = 30_000;
+const WS_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+const WS_HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 struct SafeWsSink {
@@ -67,22 +69,40 @@ enum Sink {
 }
 
 impl Sink {
-    async fn send(&mut self, msg: &RendezvousMessage) {
+    async fn send(&mut self, msg: &RendezvousMessage) -> bool {
         if let Ok(mut bytes) = msg.write_to_bytes() {
             match self {
                 Sink::Wss(s) => {
                     if let Some(key) = s.encrypt.as_mut() {
                         bytes = key.enc(&bytes);
                     }
-                    allow_err!(s.sink.send(tungstenite::Message::Binary(bytes.into())).await)
+                    let res = s.sink.send(tungstenite::Message::Binary(bytes.into())).await;
+                    let ok = res.is_ok();
+                    allow_err!(res);
+                    return ok;
                 }
                 Sink::Tss(s) => {
                     if let Some(key) = s.encrypt.as_mut() {
                         bytes = key.enc(&bytes);
                     }
-                    allow_err!(s.sink.send(Bytes::from(bytes)).await)
+                    let res = s.sink.send(Bytes::from(bytes)).await;
+                    let ok = res.is_ok();
+                    allow_err!(res);
+                    return ok;
                 }
             }
+        }
+        false
+    }
+
+    async fn send_heartbeat(&mut self) -> bool {
+        match self {
+            Sink::Wss(s) => s
+                .sink
+                .send(tungstenite::Message::Binary(Vec::new().into()))
+                .await
+                .is_ok(),
+            Sink::Tss(s) => s.sink.send(Bytes::new()).await.is_ok(),
         }
     }
 }
@@ -639,6 +659,7 @@ impl RendezvousServer {
         addr: SocketAddr,
         key: &str,
         ws: bool,
+        ws_peer_id: &mut Option<String>,
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             // log::debug!("Received TCP message from {}: {:?}", addr, msg_in);
@@ -690,7 +711,7 @@ impl RendezvousServer {
                         rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        self.send_to_peer(msg_out, peer_addr).await;
                     }
                     return true;
                 }
@@ -708,14 +729,7 @@ impl RendezvousServer {
                             ice.socket_addr = AddrMangle::encode(addr).into();
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_ice_candidate(ice);
-                            let ws_key = try_into_v4(peer_addr);
-                            let ws_sink = self.ws_map.lock().await.remove(&ws_key);
-                            if let Some(mut s) = ws_sink {
-                                let _ = timeout(3000, s.send(&msg_out)).await;
-                                self.ws_map.lock().await.entry(ws_key).or_insert(s);
-                            } else {
-                                self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
-                            }
+                            self.send_to_peer(msg_out, peer_addr).await;
                         }
                     } else if !ice.socket_addr.is_empty() {
                         let addr_a = AddrMangle::decode(&ice.socket_addr);
@@ -787,6 +801,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let registered_id = rk.id.clone();
                     let response = self.handle_register_pk(rk, addr, ws).await;
                     match response {
                         Err(err) => {
@@ -806,7 +821,8 @@ impl RendezvousServer {
                             });
                             Self::send_to_sink(sink, msg_out).await;
                             if ws {
-                                // for ws, we can only get addr when register_pk
+                                // Track the peer id for heartbeat keepalive and last_reg_time refresh.
+                                *ws_peer_id = Some(registered_id);
                                 if let Some(sink) = sink.take() {
                                     self.ws_map.lock().await.insert(try_into_v4(addr), sink);
                                 }
@@ -1297,6 +1313,19 @@ impl RendezvousServer {
     }
 
     #[inline]
+    async fn send_to_peer(&self, msg: RendezvousMessage, peer_addr: SocketAddr) {
+        let ws_key = try_into_v4(peer_addr);
+        let ws_sink = self.ws_map.lock().await.remove(&ws_key);
+        if let Some(mut s) = ws_sink {
+            if matches!(timeout(3000, s.send(&msg)).await, Ok(true)) {
+                self.ws_map.lock().await.entry(ws_key).or_insert(s);
+            }
+        } else {
+            self.tx.send(Data::Msg(msg.into(), peer_addr)).ok();
+        }
+    }
+
+    #[inline]
     async fn handle_tcp_punch_hole_request(
         &mut self,
         addr: SocketAddr,
@@ -1306,14 +1335,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
-            let ws_key = try_into_v4(addr);
-            let sink = self.ws_map.lock().await.remove(&ws_key);
-            if let Some(mut s) = sink {
-                let _ = timeout(3000, s.send(&msg)).await;
-                self.ws_map.lock().await.entry(ws_key).or_insert(s);
-            } else {
-                self.tx.send(Data::Msg(msg.into(), addr))?;
-            }
+            self.send_to_peer(msg, addr).await;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
@@ -1666,12 +1688,80 @@ impl RendezvousServer {
                 sink: a,
                 encrypt: None,
             }));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            let mut ws_peer_id: Option<String> = None;
+            let mut last_activity = Instant::now();
+            let ws_key = try_into_v4(addr);
+            loop {
+                match timeout(WS_HEARTBEAT_INTERVAL_MS, b.next()).await {
+                    Ok(Some(Ok(tungstenite::Message::Binary(bytes)))) => {
+                        last_activity = Instant::now();
+                        if bytes.is_empty() {
+                            if let Some(ref peer_id) = ws_peer_id {
+                                if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                                    peer.write().await.last_reg_time = Instant::now();
+                                }
+                            }
+                            continue;
+                        }
+                        if !self
+                            .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ws_peer_id)
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(tungstenite::Message::Pong(_)))) => {
+                        last_activity = Instant::now();
+                        if let Some(ref peer_id) = ws_peer_id {
+                            if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                                peer.write().await.last_reg_time = Instant::now();
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(tungstenite::Message::Ping(_)))) => {
+                        last_activity = Instant::now();
+                    }
+                    Ok(Some(Ok(tungstenite::Message::Close(_))))
+                    | Ok(Some(Err(_)))
+                    | Ok(None) => {
                         break;
                     }
+                    Ok(_) => {}
+                    Err(_) => {
+                        let elapsed = last_activity.elapsed().as_millis() as u64;
+                        if ws_peer_id.is_none() {
+                            if elapsed >= REG_TIMEOUT as u64 {
+                                break;
+                            }
+                            continue;
+                        }
+                        if elapsed >= WS_HEARTBEAT_TIMEOUT_MS {
+                            log::debug!(
+                                "WebSocket peer {:?} timed out after {}ms",
+                                ws_peer_id,
+                                elapsed
+                            );
+                            break;
+                        }
+                        let mut hb_sink = self.ws_map.lock().await.remove(&ws_key);
+                        if let Some(mut s) = hb_sink.take() {
+                            if matches!(timeout(3000, s.send_heartbeat()).await, Ok(true)) {
+                                self.ws_map.lock().await.entry(ws_key).or_insert(s);
+                            } else {
+                                break;
+                            }
+                        } else if let Some(s) = sink.as_mut() {
+                            if !matches!(timeout(3000, s.send_heartbeat()).await, Ok(true)) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
                 }
+            }
+            if ws_peer_id.is_some() {
+                self.ws_map.lock().await.remove(&ws_key);
             }
         } else {
             let (a, mut b) = Framed::new(stream, tcp_codec(*MAX_MESSAGE)).split();
@@ -1681,6 +1771,7 @@ impl RendezvousServer {
             }));
             // Keep receive state after the response sink moves into tcp_punch.
             let mut decrypt = None;
+            let mut unused_ws_peer_id = None;
             // Avoid key exchange if answering on nat helper port
             if !key.is_empty() {
                 self.key_exchange_phase1(addr, &mut sink).await;
@@ -1690,7 +1781,7 @@ impl RendezvousServer {
                     log::warn!("Invalid TCP packet from {addr}: {err}");
                     break;
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut unused_ws_peer_id).await {
                     break;
                 }
                 if decrypt.is_none() {
@@ -2102,6 +2193,7 @@ mod tests {
         });
         let bytes = msg.write_to_bytes().unwrap();
         let mut sink = None;
+        let mut ws_peer_id = None;
         let keep = rs
             .handle_tcp(
                 &bytes,
@@ -2109,8 +2201,122 @@ mod tests {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45000),
                 "",
                 false,
+                &mut ws_peer_id,
             )
             .await;
         assert!(keep, "IceCandidate must return true to keep trickle TCP alive");
+    }
+
+    #[hbb_common::tokio::test]
+    async fn ws_request_relay_routes_via_ws_map_and_cleans_up_on_close() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (pk_b, sk_b) = box_::gen_keypair();
+        let mut rs = RendezvousServer {
+            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            pm: PeerMap::new().await.unwrap(),
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk: None,
+                secure_tcp_pk_b: pk_b,
+                secure_tcp_sk_b: sk_b,
+            }),
+            ws_map: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // Spin up a local WS listener to exercise real handle_listener_inner + ws_map routing.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let mut rs_server = rs.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            let _ = rs_server.handle_listener_inner(stream, peer_addr, "", true).await;
+        });
+
+        let tcp = TcpStream::connect(server_addr).await.unwrap();
+        let (mut ws_client, _) =
+            tokio_tungstenite::client_async(format!("ws://{server_addr}"), tcp)
+                .await
+                .unwrap();
+
+        // Register a peer over WebSocket.
+        let peer_id = format!("wspeer{}", std::process::id());
+        let mut reg = RendezvousMessage::new();
+        reg.set_register_pk(RegisterPk {
+            id: peer_id.clone(),
+            uuid: b"ws-test-uuid-0001".to_vec().into(),
+            pk: vec![7u8; 32].into(),
+            ..Default::default()
+        });
+        ws_client
+            .send(tungstenite::Message::Binary(reg.write_to_bytes().unwrap().into()))
+            .await
+            .unwrap();
+
+        // Expect RegisterPkResponse::OK.
+        let resp_frame = timeout(5_000, ws_client.next()).await.unwrap().unwrap().unwrap();
+        let tungstenite::Message::Binary(resp_bytes) = resp_frame else {
+            panic!("expected binary RegisterPkResponse");
+        };
+        let resp = RendezvousMessage::parse_from_bytes(&resp_bytes).unwrap();
+        assert!(matches!(
+            resp.union,
+            Some(rendezvous_message::Union::RegisterPkResponse(_))
+        ));
+        assert_eq!(rs.ws_map.lock().await.len(), 1);
+
+        // Send an empty heartbeat frame from client; server must keep connection open.
+        ws_client
+            .send(tungstenite::Message::Binary(Vec::new().into()))
+            .await
+            .unwrap();
+
+        // Controller sends RequestRelay for this WS-registered peer.
+        let mut req = RendezvousMessage::new();
+        req.set_request_relay(RequestRelay {
+            id: peer_id.clone(),
+            uuid: "relay-uuid-test-1234".to_owned(),
+            relay_server: "relay.example.com".to_owned(),
+            ..Default::default()
+        });
+        let mut ctrl_sink = None;
+        let mut ctrl_peer_id = None;
+        let keep = rs
+            .handle_tcp(
+                &req.write_to_bytes().unwrap(),
+                &mut ctrl_sink,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45001),
+                "",
+                true,
+                &mut ctrl_peer_id,
+            )
+            .await;
+        assert!(keep);
+
+        // RequestRelay must arrive on the WebSocket connection, NOT via UDP tx channel.
+        assert!(rx.try_recv().is_err(), "RequestRelay leaked to UDP channel");
+        let relayed_frame = timeout(5_000, ws_client.next()).await.unwrap().unwrap().unwrap();
+        let tungstenite::Message::Binary(relayed_bytes) = relayed_frame else {
+            panic!("expected binary RequestRelay on WebSocket");
+        };
+        let relayed = RendezvousMessage::parse_from_bytes(&relayed_bytes).unwrap();
+        match relayed.union {
+            Some(rendezvous_message::Union::RequestRelay(rr)) => {
+                assert_eq!(rr.uuid, "relay-uuid-test-1234");
+            }
+            other => panic!("expected RequestRelay, got {other:?}"),
+        }
+
+        // Closing the WS client must clean up ws_map.
+        ws_client.close(None).await.unwrap();
+        timeout(5_000, server_task).await.unwrap().unwrap();
+        assert!(rs.ws_map.lock().await.is_empty(), "ws_map entry leaked after WS close");
     }
 }
