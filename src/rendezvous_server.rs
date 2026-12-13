@@ -641,6 +641,7 @@ impl RendezvousServer {
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_test_nat_response(TestNatResponse {
                         port: addr.port() as _,
+                        socket_addr: AddrMangle::encode(addr).into(),
                         ..Default::default()
                     });
                     socket.send(&msg_out, addr).await?;
@@ -1230,6 +1231,7 @@ impl RendezvousServer {
                     addr
                 );
                 let socket_addr_v6 = ph.socket_addr_v6.clone();
+                let socket_addr_v4 = ph.socket_addr_v4.clone();
                 let webrtc_sdp_offer = ph.webrtc_sdp_offer.clone();
                 let udp_port = ph.udp_port;
                 let force_relay = ph.force_relay;
@@ -1243,6 +1245,7 @@ impl RendezvousServer {
                     upnp_port,
                     socket_addr_v6,
                     webrtc_sdp_offer,
+                    socket_addr_v4,
                     ..Default::default()
                 });
             }
