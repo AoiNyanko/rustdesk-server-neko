@@ -68,6 +68,74 @@ enum Sink {
     Tss(SafeTcpStreamSink),
 }
 
+type SharedSink = Arc<Mutex<Option<Sink>>>;
+
+/// Removes `key` from `map` only when the current entry still points to `target`, preventing a
+/// stale connection teardown or failed send from deleting a newer connection on the same address.
+async fn remove_shared_sink_if_match(
+    map: &Mutex<HashMap<SocketAddr, SharedSink>>,
+    key: SocketAddr,
+    target: &SharedSink,
+) {
+    let mut guard = map.lock().await;
+    if guard
+        .get(&key)
+        .map(|cur| Arc::ptr_eq(cur, target))
+        .unwrap_or(false)
+    {
+        guard.remove(&key);
+    }
+}
+
+/// Sends `msg` (or a WS/TCP heartbeat when `msg.is_none()`) on `shared_sink` within `timeout_ms`
+/// total (covering both lock wait and write). Uses an RAII drop guard so any write error OR
+/// mid-write timeout cancellation atomically clears `*guard = None` BEFORE releasing the mutex,
+/// ensuring queued waiters fail in 0 ms instead of stacking timeouts or writing into a half-flushed
+/// frame.
+async fn send_on_shared_sink(
+    shared_sink: &SharedSink,
+    msg: Option<&RendezvousMessage>,
+    timeout_ms: u64,
+) -> bool {
+    struct CancelPoison<'a> {
+        guard: hbb_common::tokio::sync::MutexGuard<'a, Option<Sink>>,
+        completed: bool,
+    }
+    impl Drop for CancelPoison<'_> {
+        fn drop(&mut self) {
+            if !self.completed {
+                *self.guard = None;
+            }
+        }
+    }
+
+    matches!(
+        timeout(timeout_ms, async {
+            let guard = shared_sink.lock().await;
+            if guard.is_none() {
+                return false;
+            }
+            let mut poison = CancelPoison {
+                guard,
+                completed: false,
+            };
+            let ok = match poison.guard.as_mut() {
+                Some(s) => match msg {
+                    Some(m) => s.send(m).await,
+                    None => s.send_heartbeat().await,
+                },
+                None => false,
+            };
+            if ok {
+                poison.completed = true;
+            }
+            ok
+        })
+        .await,
+        Ok(true)
+    )
+}
+
 impl Sink {
     async fn send(&mut self, msg: &RendezvousMessage) -> bool {
         if let Ok(mut bytes) = msg.write_to_bytes() {
@@ -234,14 +302,14 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct RendezvousServer {
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    tcp_punch: Arc<Mutex<HashMap<SocketAddr, SharedSink>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Arc<Mutex<Sink>>>>>,
+    ws_map: Arc<Mutex<HashMap<SocketAddr, SharedSink>>>,
 }
 
 enum LoopFailure {
@@ -661,6 +729,7 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
         ws_peer_id: &mut Option<String>,
+        owned_shared_sink: &mut Option<SharedSink>,
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             // log::debug!("Received TCP message from {}: {:?}", addr, msg_in);
@@ -690,7 +759,9 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                        let shared = Arc::new(Mutex::new(Some(sink)));
+                        *owned_shared_sink = Some(shared.clone());
+                        self.tcp_punch.lock().await.insert(try_into_v4(addr), shared);
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
@@ -705,7 +776,9 @@ impl RendezvousServer {
                     }
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                        let shared = Arc::new(Mutex::new(Some(sink)));
+                        *owned_shared_sink = Some(shared.clone());
+                        self.tcp_punch.lock().await.insert(try_into_v4(addr), shared);
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
@@ -825,10 +898,9 @@ impl RendezvousServer {
                                 // Track the peer id for heartbeat keepalive and last_reg_time refresh.
                                 *ws_peer_id = Some(registered_id);
                                 if let Some(sink) = sink.take() {
-                                    self.ws_map
-                                        .lock()
-                                        .await
-                                        .insert(try_into_v4(addr), Arc::new(Mutex::new(sink)));
+                                    let shared = Arc::new(Mutex::new(Some(sink)));
+                                    *owned_shared_sink = Some(shared.clone());
+                                    self.ws_map.lock().await.insert(try_into_v4(addr), shared);
                                 }
                             }
                             return true;
@@ -1284,10 +1356,15 @@ impl RendezvousServer {
 
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
-        tokio::spawn(async move {
-            Self::send_to_sink(&mut tcp, msg).await;
-        });
+        let shared = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        if let Some(shared_sink) = shared {
+            tokio::spawn(async move {
+                let _ = send_on_shared_sink(&shared_sink, Some(&msg), 3000).await;
+                if let Ok(mut guard) = shared_sink.try_lock() {
+                    *guard = None;
+                }
+            });
+        }
     }
 
     #[inline]
@@ -1303,18 +1380,24 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
-        Self::send_to_sink(&mut sink, msg).await;
+        let shared = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        if let Some(shared_sink) = shared {
+            let _ = send_on_shared_sink(&shared_sink, Some(&msg), 3000).await;
+            if let Ok(mut guard) = shared_sink.try_lock() {
+                *guard = None;
+            }
+        }
         Ok(())
     }
 
     #[inline]
     async fn send_to_tcp_keep(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
         let key = try_into_v4(addr);
-        let mut sink = self.tcp_punch.lock().await.remove(&key);
-        if let Some(mut s) = sink.take() {
-            let _ = timeout(3000, s.send(&msg)).await;
-            self.tcp_punch.lock().await.entry(key).or_insert(s);
+        let shared = self.tcp_punch.lock().await.get(&key).cloned();
+        if let Some(shared_sink) = shared {
+            if !send_on_shared_sink(&shared_sink, Some(&msg), 3000).await {
+                remove_shared_sink_if_match(&self.tcp_punch, key, &shared_sink).await;
+            }
         }
     }
 
@@ -1323,19 +1406,8 @@ impl RendezvousServer {
         let ws_key = try_into_v4(peer_addr);
         let ws_sink = self.ws_map.lock().await.get(&ws_key).cloned();
         if let Some(shared_sink) = ws_sink {
-            let sent = {
-                let mut s = shared_sink.lock().await;
-                matches!(timeout(3000, s.send(&msg)).await, Ok(true))
-            };
-            if !sent {
-                let mut map = self.ws_map.lock().await;
-                if map
-                    .get(&ws_key)
-                    .map(|cur| Arc::ptr_eq(cur, &shared_sink))
-                    .unwrap_or(false)
-                {
-                    map.remove(&ws_key);
-                }
+            if !send_on_shared_sink(&shared_sink, Some(&msg), 3000).await {
+                remove_shared_sink_if_match(&self.ws_map, ws_key, &shared_sink).await;
             }
         } else {
             self.tx.send(Data::Msg(msg.into(), peer_addr)).ok();
@@ -1666,6 +1738,7 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let mut sink;
+        let mut owned_shared_sink: Option<SharedSink> = None;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
@@ -1721,7 +1794,15 @@ impl RendezvousServer {
                             continue;
                         }
                         if !self
-                            .handle_tcp(&bytes, &mut sink, addr, key, ws, &mut ws_peer_id)
+                            .handle_tcp(
+                                &bytes,
+                                &mut sink,
+                                addr,
+                                key,
+                                ws,
+                                &mut ws_peer_id,
+                                &mut owned_shared_sink,
+                            )
                             .await
                         {
                             break;
@@ -1762,11 +1843,9 @@ impl RendezvousServer {
                         }
                         let hb_sink = self.ws_map.lock().await.get(&ws_key).cloned();
                         if let Some(shared_sink) = hb_sink {
-                            let ok = {
-                                let mut s = shared_sink.lock().await;
-                                matches!(timeout(3000, s.send_heartbeat()).await, Ok(true))
-                            };
-                            if !ok {
+                            if !send_on_shared_sink(&shared_sink, None, 3000).await {
+                                remove_shared_sink_if_match(&self.ws_map, ws_key, &shared_sink)
+                                    .await;
                                 break;
                             }
                         } else if let Some(s) = sink.as_mut() {
@@ -1780,7 +1859,12 @@ impl RendezvousServer {
                 }
             }
             if ws_peer_id.is_some() {
-                self.ws_map.lock().await.remove(&ws_key);
+                if let Some(ref shared) = owned_shared_sink {
+                    remove_shared_sink_if_match(&self.ws_map, ws_key, shared).await;
+                    if let Ok(mut guard) = shared.try_lock() {
+                        *guard = None;
+                    }
+                }
             }
         } else {
             let (a, mut b) = Framed::new(stream, tcp_codec(*MAX_MESSAGE)).split();
@@ -1800,7 +1884,18 @@ impl RendezvousServer {
                     log::warn!("Invalid TCP packet from {addr}: {err}");
                     break;
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut unused_ws_peer_id).await {
+                if !self
+                    .handle_tcp(
+                        &bytes,
+                        &mut sink,
+                        addr,
+                        key,
+                        ws,
+                        &mut unused_ws_peer_id,
+                        &mut owned_shared_sink,
+                    )
+                    .await
+                {
                     break;
                 }
                 if decrypt.is_none() {
@@ -1810,8 +1905,11 @@ impl RendezvousServer {
                 }
             }
         }
-        if sink.is_none() {
-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        if let Some(ref shared) = owned_shared_sink {
+            remove_shared_sink_if_match(&self.tcp_punch, try_into_v4(addr), shared).await;
+            if let Ok(mut guard) = shared.try_lock() {
+                *guard = None;
+            }
         }
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
@@ -2213,6 +2311,7 @@ mod tests {
         let bytes = msg.write_to_bytes().unwrap();
         let mut sink = None;
         let mut ws_peer_id = None;
+        let mut owned_shared = None;
         let keep = rs
             .handle_tcp(
                 &bytes,
@@ -2221,6 +2320,7 @@ mod tests {
                 "",
                 false,
                 &mut ws_peer_id,
+                &mut owned_shared,
             )
             .await;
         assert!(keep, "IceCandidate must return true to keep trickle TCP alive");
@@ -2307,6 +2407,7 @@ mod tests {
         });
         let mut ctrl_sink = None;
         let mut ctrl_peer_id = None;
+        let mut ctrl_owned_shared = None;
         let keep = rs
             .handle_tcp(
                 &req.write_to_bytes().unwrap(),
@@ -2315,6 +2416,7 @@ mod tests {
                 "",
                 true,
                 &mut ctrl_peer_id,
+                &mut ctrl_owned_shared,
             )
             .await;
         assert!(keep);
@@ -2371,5 +2473,97 @@ mod tests {
         ws_client.close(None).await.unwrap();
         timeout(5_000, server_task).await.unwrap().unwrap();
         assert!(rs.ws_map.lock().await.is_empty(), "ws_map entry leaked after WS close");
+    }
+
+    #[hbb_common::tokio::test]
+    async fn shared_sink_ptr_eq_and_concurrent_tcp_keep_ice_candidates() {
+        // 1. remove_shared_sink_if_match must NOT remove a newer entry on the same key.
+        let map: Mutex<HashMap<SocketAddr, SharedSink>> = Mutex::new(HashMap::new());
+        let key: SocketAddr = "127.0.0.1:45010".parse().unwrap();
+        let old_entry: SharedSink = Arc::new(Mutex::new(None));
+        let new_entry: SharedSink = Arc::new(Mutex::new(None));
+        map.lock().await.insert(key, new_entry.clone());
+        remove_shared_sink_if_match(&map, key, &old_entry).await;
+        assert_eq!(map.lock().await.len(), 1, "old handle must not evict new entry");
+        remove_shared_sink_if_match(&map, key, &new_entry).await;
+        assert!(map.lock().await.is_empty(), "matching handle must be removed");
+
+        // 2. Poisoned (None) sink fails immediately in <50ms without stacking 3s timeout.
+        let poisoned: SharedSink = Arc::new(Mutex::new(None));
+        let t0 = Instant::now();
+        assert!(!send_on_shared_sink(&poisoned, None, 3000).await);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // 3. send_to_tcp_keep delivers concurrent ICE candidates without dropping any while busy.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (pk_b, sk_b) = box_::gen_keypair();
+        let mut rs = RendezvousServer {
+            tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            pm: PeerMap::new().await.unwrap(),
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0,
+                version: String::new(),
+                software_url: String::new(),
+                mask: None,
+                local_ip: String::new(),
+                sk: None,
+                secure_tcp_pk_b: pk_b,
+                secure_tcp_sk_b: sk_b,
+            }),
+            ws_map: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let client_fut = TcpStream::connect(srv_addr);
+        let accept_fut = listener.accept();
+        let (client_res, accept_res) = hbb_common::tokio::join!(client_fut, accept_fut);
+        let client_stream = client_res.unwrap();
+        let (server_stream, peer_addr) = accept_res.unwrap();
+        let (a, _b) = Framed::new(server_stream, tcp_codec(*MAX_MESSAGE)).split();
+        let shared = Arc::new(Mutex::new(Some(Sink::Tss(SafeTcpStreamSink {
+            sink: a,
+            encrypt: None,
+        }))));
+        let tcp_key = try_into_v4(peer_addr);
+        rs.tcp_punch.lock().await.insert(tcp_key, shared.clone());
+
+        let mut client_framed = Framed::new(client_stream, tcp_codec(*MAX_MESSAGE));
+        let guard = shared.lock().await;
+        let mut rs1 = rs.clone();
+        let mut rs2 = rs.clone();
+        let mut ice1 = RendezvousMessage::new();
+        ice1.set_ice_candidate(IceCandidate {
+            session_key: "sk".to_owned(),
+            candidate: "cand-1".to_owned(),
+            ..Default::default()
+        });
+        let mut ice2 = RendezvousMessage::new();
+        ice2.set_ice_candidate(IceCandidate {
+            session_key: "sk".to_owned(),
+            candidate: "cand-2".to_owned(),
+            ..Default::default()
+        });
+        let t1 = tokio::spawn(async move { rs1.send_to_tcp_keep(ice1, tcp_key).await });
+        let t2 = tokio::spawn(async move { rs2.send_to_tcp_keep(ice2, tcp_key).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+        timeout(5_000, t1).await.unwrap().unwrap();
+        timeout(5_000, t2).await.unwrap().unwrap();
+
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let bytes = timeout(5_000, client_framed.next()).await.unwrap().unwrap().unwrap();
+            let msg = RendezvousMessage::parse_from_bytes(&bytes).unwrap();
+            if let Some(rendezvous_message::Union::IceCandidate(c)) = msg.union {
+                got.push(c.candidate);
+            }
+        }
+        got.sort();
+        assert_eq!(got, vec!["cand-1".to_owned(), "cand-2".to_owned()]);
+        assert_eq!(rs.tcp_punch.lock().await.len(), 1);
     }
 }
