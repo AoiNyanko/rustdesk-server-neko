@@ -241,7 +241,7 @@ pub struct RendezvousServer {
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    ws_map: Arc<Mutex<HashMap<SocketAddr, Arc<Mutex<Sink>>>>>,
 }
 
 enum LoopFailure {
@@ -825,7 +825,10 @@ impl RendezvousServer {
                                 // Track the peer id for heartbeat keepalive and last_reg_time refresh.
                                 *ws_peer_id = Some(registered_id);
                                 if let Some(sink) = sink.take() {
-                                    self.ws_map.lock().await.insert(try_into_v4(addr), sink);
+                                    self.ws_map
+                                        .lock()
+                                        .await
+                                        .insert(try_into_v4(addr), Arc::new(Mutex::new(sink)));
                                 }
                             }
                             return true;
@@ -1318,10 +1321,21 @@ impl RendezvousServer {
     #[inline]
     async fn send_to_peer(&self, msg: RendezvousMessage, peer_addr: SocketAddr) {
         let ws_key = try_into_v4(peer_addr);
-        let ws_sink = self.ws_map.lock().await.remove(&ws_key);
-        if let Some(mut s) = ws_sink {
-            if matches!(timeout(3000, s.send(&msg)).await, Ok(true)) {
-                self.ws_map.lock().await.entry(ws_key).or_insert(s);
+        let ws_sink = self.ws_map.lock().await.get(&ws_key).cloned();
+        if let Some(shared_sink) = ws_sink {
+            let sent = {
+                let mut s = shared_sink.lock().await;
+                matches!(timeout(3000, s.send(&msg)).await, Ok(true))
+            };
+            if !sent {
+                let mut map = self.ws_map.lock().await;
+                if map
+                    .get(&ws_key)
+                    .map(|cur| Arc::ptr_eq(cur, &shared_sink))
+                    .unwrap_or(false)
+                {
+                    map.remove(&ws_key);
+                }
             }
         } else {
             self.tx.send(Data::Msg(msg.into(), peer_addr)).ok();
@@ -1746,11 +1760,13 @@ impl RendezvousServer {
                             );
                             break;
                         }
-                        let mut hb_sink = self.ws_map.lock().await.remove(&ws_key);
-                        if let Some(mut s) = hb_sink.take() {
-                            if matches!(timeout(3000, s.send_heartbeat()).await, Ok(true)) {
-                                self.ws_map.lock().await.entry(ws_key).or_insert(s);
-                            } else {
+                        let hb_sink = self.ws_map.lock().await.get(&ws_key).cloned();
+                        if let Some(shared_sink) = hb_sink {
+                            let ok = {
+                                let mut s = shared_sink.lock().await;
+                                matches!(timeout(3000, s.send_heartbeat()).await, Ok(true))
+                            };
+                            if !ok {
                                 break;
                             }
                         } else if let Some(s) = sink.as_mut() {
@@ -2315,6 +2331,40 @@ mod tests {
                 assert_eq!(rr.uuid, "relay-uuid-test-1234");
             }
             other => panic!("expected RequestRelay, got {other:?}"),
+        }
+
+        // Simulate a concurrent heartbeat/forward holding the per-peer sink lock:
+        // a simultaneous send_to_peer must wait on the sink instead of missing ws_map and leaking to UDP.
+        let peer_ws_key = *rs.ws_map.lock().await.keys().next().unwrap();
+        let peer_shared_sink = rs.ws_map.lock().await.get(&peer_ws_key).unwrap().clone();
+        let sink_guard = peer_shared_sink.lock().await;
+        let rs_concurrent = rs.clone();
+        let mut req2 = RendezvousMessage::new();
+        req2.set_request_relay(RequestRelay {
+            id: peer_id.clone(),
+            uuid: "relay-uuid-concurrent-5678".to_owned(),
+            relay_server: "relay.example.com".to_owned(),
+            ..Default::default()
+        });
+        let send_task = tokio::spawn(async move {
+            rs_concurrent.send_to_peer(req2, peer_ws_key).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(rs.ws_map.lock().await.len(), 1);
+        assert!(rx.try_recv().is_err(), "concurrent send_to_peer leaked to UDP while sink busy");
+        drop(sink_guard);
+        timeout(5_000, send_task).await.unwrap().unwrap();
+        assert!(rx.try_recv().is_err(), "concurrent send_to_peer leaked to UDP after release");
+        let relayed_frame2 = timeout(5_000, ws_client.next()).await.unwrap().unwrap().unwrap();
+        let tungstenite::Message::Binary(relayed_bytes2) = relayed_frame2 else {
+            panic!("expected binary RequestRelay #2 on WebSocket");
+        };
+        let relayed2 = RendezvousMessage::parse_from_bytes(&relayed_bytes2).unwrap();
+        match relayed2.union {
+            Some(rendezvous_message::Union::RequestRelay(rr)) => {
+                assert_eq!(rr.uuid, "relay-uuid-concurrent-5678");
+            }
+            other => panic!("expected RequestRelay #2, got {other:?}"),
         }
 
         // Closing the WS client must clean up ws_map.
